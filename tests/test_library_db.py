@@ -549,6 +549,88 @@ class TestLibraryDB(unittest.TestCase):
         alb = self.db.query_albums()[0]
         self.assertIn("Upscaled Hi-Res album quorum", alb["coherence_summary"])
 
+    def test_discover_albums_ignores_appledouble_stubs_only(self) -> None:
+        """AppleDouble `._*.flac` sidecars (magic 00 05 16 07) are ignored while
+        genuine or corrupt `.flac` files without AppleDouble magic remain visible."""
+        alb_dir = os.path.join(self.tmp, "AppleDoubleAlbum")
+        os.makedirs(alb_dir, exist_ok=True)
+        real_track = os.path.join(alb_dir, "01 - Real.flac")
+        ad_stub = os.path.join(alb_dir, "._01 - Real.flac")
+        corrupt_dot = os.path.join(alb_dir, "._02 - Corrupt.flac")
+        with open(real_track, "wb") as fh:
+            fh.write(b"fLaC" + b"\x00" * 32)
+        with open(ad_stub, "wb") as fh:
+            fh.write(b"\x00\x05\x16\x07" + b"\x00" * 64)
+        with open(corrupt_dot, "wb") as fh:
+            fh.write(b"JUNK_NOT_APPLEDOUBLE")
+
+        self.assertTrue(ldb._is_appledouble_stub(ad_stub))
+        self.assertFalse(ldb._is_appledouble_stub(real_track))
+        self.assertFalse(ldb._is_appledouble_stub(corrupt_dot))
+
+        discovered = ldb.discover_albums(alb_dir)
+        self.assertEqual(len(discovered), 1)
+        names = [os.path.basename(p) for p in discovered[0]["flac_files"]]
+        self.assertIn("01 - Real.flac", names)
+        self.assertIn("._02 - Corrupt.flac", names)
+        self.assertNotIn("._01 - Real.flac", names)
+        self.assertEqual(ldb.discover_albums(ad_stub), [])
+
+    def test_remove_album_deletes_index_entries_only_for_quick_drop_and_root_albums(self) -> None:
+        """remove_album removes Quick Drop (root_id=NULL) and root-linked albums
+        and their tracks atomically without deleting audio files on disk."""
+        qd_dir = os.path.join(self.tmp, "QuickDropAlbum")
+        root_dir = os.path.join(self.tmp, "ConnectedRoot")
+        root_alb_dir = os.path.join(root_dir, "RootAlbum")
+        os.makedirs(qd_dir, exist_ok=True)
+        os.makedirs(root_alb_dir, exist_ok=True)
+
+        qd_flac = os.path.join(qd_dir, "01.flac")
+        root_flac = os.path.join(root_alb_dir, "01.flac")
+        with open(qd_flac, "wb") as fh:
+            fh.write(b"fLaC" + b"\x00" * 32)
+        with open(root_flac, "wb") as fh:
+            fh.write(b"fLaC" + b"\x00" * 32)
+
+        root = self.db.add_root(root_dir, label="NAS Music")
+        qd_alb = self.db.upsert_album_results(
+            qd_dir,
+            [_make_result(qd_dir, "01.flac", verdict="GENUINE LOSSLESS", score=0.95)],
+            "17.3",
+            root_id=None,
+            read_tags=False,
+        )
+        root_alb = self.db.upsert_album_results(
+            root_alb_dir,
+            [_make_result(root_alb_dir, "01.flac", verdict="TRANSCODE / FAKE", score=0.10)],
+            "17.3",
+            root_id=int(root["id"]),
+            read_tags=False,
+        )
+        qd_id = int(qd_alb["id"])
+        root_alb_id = int(root_alb["id"])
+
+        self.assertEqual(self.db.get_sidebar_counts()["albums"], 2)
+        self.assertEqual(self.db.get_sidebar_counts()["tracks"], 2)
+
+        # Remove Quick Drop album (root_id IS NULL)
+        self.assertTrue(self.db.remove_album(qd_id))
+        self.assertFalse(self.db.remove_album(qd_id))
+        self.assertIsNone(self.db.get_album(qd_id))
+        self.assertTrue(os.path.isfile(qd_flac))
+        self.assertEqual(self.db.get_sidebar_counts()["albums"], 1)
+        self.assertEqual(self.db.get_sidebar_counts()["tracks"], 1)
+
+        # Remove root-linked album; root folder stays configured, files stay on disk
+        self.assertTrue(self.db.remove_album(root_alb_id))
+        self.assertIsNone(self.db.get_album(root_alb_id))
+        self.assertTrue(os.path.isfile(root_flac))
+        self.assertEqual(self.db.get_sidebar_counts()["albums"], 0)
+        self.assertEqual(self.db.get_sidebar_counts()["tracks"], 0)
+        roots = self.db.list_roots()
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(int(roots[0]["album_count"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
