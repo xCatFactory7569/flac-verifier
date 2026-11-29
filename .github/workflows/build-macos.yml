@@ -34,13 +34,21 @@ jobs:
       # numpy/scipy are pinned to the versions the project verifies against.
       # SciPy must stay on 1.15.x: the packaged app uses SciPy's pypocketfft module,
       # which SciPy 1.16+ removed.
+      # IMPORTANT: on this macOS 15 runner pip would pick the "macosx_14_0" wheels of
+      # numpy/scipy, which refuse to run on macOS 13. So we explicitly download the
+      # older-macOS wheels (10.9 / 10.13 baseline) and install those first.
       - name: Install dependencies
         run: |
           .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip download --no-deps --only-binary=:all: \
+            --platform macosx_10_13_x86_64 --python-version 3.10 \
+            --implementation cp --abi cp310 \
+            "numpy==2.2.6" "scipy==1.15.3" -d wheels
+          ls -la wheels
+          .venv/bin/python -m pip install --no-deps wheels/*.whl
           .venv/bin/python -m pip install --prefer-binary \
-            --only-binary=numpy,scipy,soundfile,pillow \
-            "numpy==2.2.6" "scipy==1.15.3" "soundfile==0.13.1" \
-            mutagen pillow reportlab pywebview pyinstaller
+            --only-binary=soundfile,pillow \
+            "soundfile==0.13.1" mutagen pillow reportlab pywebview pyinstaller
           .venv/bin/python -m pip freeze | tee build-requirements-frozen.txt
 
       - name: Apply macOS patches to the source
