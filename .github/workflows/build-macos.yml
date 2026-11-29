@@ -1,0 +1,151 @@
+name: Build macOS (Intel, macOS 13+)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Also publish the DMG as a GitHub Release (easier to download later)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # only used if you tick "publish_release"
+
+jobs:
+  build-macos-intel:
+    name: macOS Intel (x86_64) · .app + DMG
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # Official python.org build (3.10.11 = same version the Windows release uses).
+      # Its binaries target very old macOS versions, so the app will run on macOS 13.
+      - name: Install Python 3.10.11 from python.org
+        run: |
+          curl -fsSL --retry 3 -o python.pkg \
+            https://www.python.org/ftp/python/3.10.11/python-3.10.11-macos11.pkg
+          sudo installer -pkg python.pkg -target /
+          /Library/Frameworks/Python.framework/Versions/3.10/bin/python3.10 -m venv .venv
+          .venv/bin/python --version
+          .venv/bin/python -c "import platform; print('machine:', platform.machine()); assert platform.machine()=='x86_64'"
+
+      # numpy/scipy are pinned to the versions the project verifies against.
+      # SciPy must stay on 1.15.x: the packaged app uses SciPy's pypocketfft module,
+      # which SciPy 1.16+ removed.
+      - name: Install dependencies
+        run: |
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install --prefer-binary \
+            --only-binary=numpy,scipy,soundfile,pillow \
+            "numpy==2.2.6" "scipy==1.15.3" "soundfile==0.13.1" \
+            mutagen pillow reportlab pywebview pyinstaller
+          .venv/bin/python -m pip freeze | tee build-requirements-frozen.txt
+
+      - name: Apply macOS patches to the source
+        run: .venv/bin/python macos/apply_macos_patches.py
+
+      - name: Build the .app with PyInstaller
+        run: |
+          .venv/bin/python -m PyInstaller macos/flac_verifier_macos.spec --noconfirm --clean
+          ls -la dist
+          du -sh "dist/FLAC Verifier.app"
+
+      # Ad-hoc signature (no Apple developer account needed). Keeps the bundle consistent.
+      - name: Ad-hoc code sign
+        run: |
+          codesign --force --deep --sign - "dist/FLAC Verifier.app"
+          codesign --verify --deep --strict --verbose=2 "dist/FLAC Verifier.app"
+
+      # The app must not contain anything that needs a macOS newer than 13.
+      - name: Check minimum macOS version of every binary
+        run: |
+          .venv/bin/python - <<'PY'
+          import os, subprocess, sys
+          app = "dist/FLAC Verifier.app"
+          limit = (13, 0)
+          worst, offenders, scanned = (0, 0), [], 0
+          def ver(s):
+              p = s.split(".")
+              return (int(p[0]), int(p[1]) if len(p) > 1 else 0)
+          for root, _, files in os.walk(app):
+              for name in files:
+                  path = os.path.join(root, name)
+                  if os.path.islink(path):
+                      continue
+                  try:
+                      with open(path, "rb") as fh:
+                          magic = fh.read(4)
+                  except OSError:
+                      continue
+                  if magic not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xce\xfa\xed\xfe", b"\xbe\xba\xfe\xca"):
+                      continue
+                  out = subprocess.run(["otool", "-arch", "x86_64", "-l", path],
+                                       capture_output=True, text=True).stdout
+                  if not out:
+                      continue
+                  scanned += 1
+                  lines, v = out.splitlines(), None
+                  for i, line in enumerate(lines):
+                      s = line.strip()
+                      if s.startswith("cmd LC_BUILD_VERSION"):
+                          for l2 in lines[i:i + 8]:
+                              if l2.strip().startswith("minos"):
+                                  v = ver(l2.split()[1]); break
+                      elif s.startswith("cmd LC_VERSION_MIN_MACOSX"):
+                          for l2 in lines[i:i + 5]:
+                              if l2.strip().startswith("version"):
+                                  v = ver(l2.split()[1]); break
+                  if v:
+                      worst = max(worst, v)
+                      if v > limit:
+                          offenders.append((v, path))
+          print(f"Scanned {scanned} x86_64 binaries. Highest required macOS: {worst[0]}.{worst[1]}")
+          for v, p in sorted(offenders, reverse=True)[:20]:
+              print(f"  TOO NEW ({v[0]}.{v[1]}): {p}")
+          if offenders:
+              print("::error::Some binaries need a macOS newer than 13. The app would not open on Ventura.")
+              sys.exit(1)
+          PY
+
+      - name: Smoke test the built app (engine, parallel workers, fidelity vs source)
+        run: .venv/bin/python macos/smoke_test.py "dist/FLAC Verifier.app"
+
+      - name: Create the DMG
+        id: dmg
+        run: |
+          VERSION=$(.venv/bin/python -c "import re;print(re.search(r'^VERSION\s*=\s*\"([^\"]+)\"',open('main.py').read(),re.M).group(1))")
+          NAME="FLAC_Verifier_${VERSION}_macOS_Intel"
+          rm -rf dmg_staging && mkdir dmg_staging
+          ditto "dist/FLAC Verifier.app" "dmg_staging/FLAC Verifier.app"
+          ln -s /Applications dmg_staging/Applications
+          hdiutil create -volname "FLAC Verifier" -srcfolder dmg_staging -ov -format UDZO "dist/${NAME}.dmg"
+          (cd dist && shasum -a 256 "${NAME}.dmg" > "${NAME}.dmg.sha256")
+          cp build-requirements-frozen.txt dist/
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          ls -la dist
+
+      - name: Upload the DMG
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FLAC-Verifier-macOS-Intel
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+            dist/build-requirements-frozen.txt
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (optional)
+        if: success() && inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: macos-v${{ steps.dmg.outputs.version }}-${{ github.run_number }}
+        run: |
+          gh release create "$TAG" dist/*.dmg dist/*.dmg.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "FLAC Verifier ${{ steps.dmg.outputs.version }} for macOS (Intel, macOS 13+)" \
+            --notes "Unofficial macOS port of FLAC VERIFIER (AGPL-3.0). Unsigned: on first launch right-click the app and choose Open."
