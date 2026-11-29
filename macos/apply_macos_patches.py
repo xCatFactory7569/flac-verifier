@@ -9,21 +9,18 @@ Design rules (so the app's analysis is NOT altered):
     upstream code it expects has changed, instead of silently doing nothing.
   * Every behaviour change is guarded so Windows/Linux behave exactly as before.
 
-Patches
-  1. main.py      - macOS frozen app: make sure the engine has a usable stdout.
-  2. gui_v3.py    - macOS: skip the in-app updater (it downloads a Windows .exe).
-  4. ui_v3/app.js - Quick Drop: show the dropped file immediately ("Analyzing...") and
+Patches (as of upstream 3.0.1)
+  1. main.py   - macOS frozen app: make sure the engine has a usable stdout pipe.
+  2. ui_v3/app.js - Quick Drop: show the dropped file immediately ("Analyzing...") and
                     ignore extra drops while an audit is already running.
-  5. gui_v3.py    - macOS frozen app: warm up the engine in the background shortly after
-                    the window opens, so the first Quick Drop is not a cold start.
-  6. gui_v3.py    - macOS: do not forward the constant stream of `dragover` events to Python
-                    (pywebview warns this is slow; the page already allows dropping itself),
-                    and write a small timing log of drop events to
-                    ~/Library/Logs/FLAC Verifier/dnd-debug.log for diagnosing slow drops.
-  3. motor_flac.py + library_db.py
-                  - ignore macOS AppleDouble stubs ("._Track.flac") that Finder
-                    leaves on FAT/exFAT/SMB drives; they are not audio and would
-                    be reported as corrupt FLAC files.
+  3. gui_v3.py - macOS frozen app: warm up the engine shortly after the window opens,
+                    so the first Quick Drop is not a cold start.
+  4. gui_v3.py - macOS: do not forward the constant stream of `dragover` events to Python
+                    (pywebview warns this is slow; the page already allows dropping), and
+                    write a small timing log to ~/Library/Logs/FLAC Verifier/dnd-debug.log.
+
+Retired patches: the AppleDouble (`._*.flac`) filter and the macOS updater guard were
+adopted upstream in 3.0.1, so they are no longer applied here.
 """
 import os
 import sys
@@ -50,25 +47,6 @@ def replace_once(text, old, new, label):
     return text.replace(old, new)
 
 
-APPLEDOUBLE_HELPER = '''def _is_appledouble_stub(path):
-    """# macOS port: True for Finder '._name' AppleDouble metadata stubs.
-
-    They carry the .flac extension but are not audio (they appear on FAT/exFAT/
-    SMB volumes). Detected by name AND by the AppleDouble magic number, so a
-    genuine file is never skipped.
-    """
-    if not os.path.basename(path).startswith("._"):
-        return False
-    try:
-        with open(path, "rb") as fh:
-            return fh.read(4) == b"\\x00\\x05\\x16\\x07"
-    except OSError:
-        return False
-
-
-'''
-
-
 def patch_main():
     t = read("main.py")
     if MARK in t:
@@ -90,64 +68,6 @@ def patch_main():
     )
     write("main.py", replace_once(t, old, new, "main.py engine stdout"))
     return "main.py: patched"
-
-
-def patch_gui_v3():
-    t = read("gui_v3.py")
-    if MARK in t:
-        return "gui_v3.py: already patched"
-    old = "    def check_updates(self, force: bool = False) -> dict[str, Any]:\n"
-    new = (
-        old
-        + "        if sys.platform == \"darwin\":  # macOS port: upstream releases are Windows installers\n"
-        + "            return {\n"
-        + "                \"ok\": False,\n"
-        + "                \"available\": False,\n"
-        + "                \"error\": \"Automatic updates are not available in this macOS build. \"\n"
-        + "                         \"Download newer builds from the repository's Actions/Releases page.\",\n"
-        + "            }\n"
-    )
-    write("gui_v3.py", replace_once(t, old, new, "gui_v3 check_updates"))
-    return "gui_v3.py: patched"
-
-
-def patch_motor_flac():
-    t = read("motor_flac.py")
-    if "_is_appledouble_stub" in t:
-        return "motor_flac.py: already patched"
-    t = replace_once(
-        t,
-        '            for f in sorted(entries, key=natural_sort_key)\n'
-        '            if f.lower().endswith(".flac")\n'
-        '        ]',
-        '            for f in sorted(entries, key=natural_sort_key)\n'
-        '            if f.lower().endswith(".flac")\n'
-        '            and not _is_appledouble_stub(os.path.join(path, f))\n'
-        '        ]',
-        "motor_flac listing")
-    t = replace_once(t, 'def main_cli(argv: "list[str] | None" = None) -> int:',
-                     APPLEDOUBLE_HELPER + 'def main_cli(argv: "list[str] | None" = None) -> int:',
-                     "motor_flac helper")
-    write("motor_flac.py", t)
-    return "motor_flac.py: patched"
-
-
-def patch_library_db():
-    t = read("library_db.py")
-    if "_is_appledouble_stub" in t:
-        return "library_db.py: already patched"
-    t = replace_once(
-        t,
-        '            (name for name in filenames if name.lower().endswith(".flac")),',
-        '            (name for name in filenames\n'
-        '             if name.lower().endswith(".flac")\n'
-        '             and not _is_appledouble_stub(os.path.join(current_root, name))),',
-        "library_db walk")
-    t = replace_once(t, "def discover_albums(root_path: str) -> list[dict[str, Any]]:",
-                     APPLEDOUBLE_HELPER + "def discover_albums(root_path: str) -> list[dict[str, Any]]:",
-                     "library_db helper")
-    write("library_db.py", t)
-    return "library_db.py: patched"
 
 
 def patch_ui_quickdrop():
@@ -181,8 +101,7 @@ def patch_engine_warmup():
     t = read("gui_v3.py")
     if "flac-engine-warmup" in t:
         return "gui_v3.py (warm-up): already patched"
-    old = ("        _bind_native_dnd(window, api)\n"
-           "        if not settings.get(\"offline_mode\", False):\n")
+    old = "        _bind_native_dnd(window, api)\n"
     new = (
         "        _bind_native_dnd(window, api)\n"
         "        if sys.platform == \"darwin\" and getattr(sys, \"frozen\", False):\n"
@@ -199,8 +118,7 @@ def patch_engine_warmup():
         "                    )\n"
         "                except Exception:\n"
         "                    pass\n"
-        "            threading.Thread(target=_warm_engine, name=\"flac-engine-warmup\", daemon=True).start()\n"
-        "        if not settings.get(\"offline_mode\", False):\n")
+        "            threading.Thread(target=_warm_engine, name=\"flac-engine-warmup\", daemon=True).start()\n")
     write("gui_v3.py", replace_once(t, old, new, "gui_v3 warm-up"))
     return "gui_v3.py (warm-up): patched"
 
@@ -268,6 +186,5 @@ def patch_dnd():
 
 
 if __name__ == "__main__":
-    for step in (patch_main, patch_gui_v3, patch_motor_flac, patch_library_db,
-                 patch_ui_quickdrop, patch_engine_warmup, patch_dnd):
+    for step in (patch_main, patch_ui_quickdrop, patch_engine_warmup, patch_dnd):
         print(step())
