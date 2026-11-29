@@ -12,6 +12,10 @@ Design rules (so the app's analysis is NOT altered):
 Patches
   1. main.py      - macOS frozen app: make sure the engine has a usable stdout.
   2. gui_v3.py    - macOS: skip the in-app updater (it downloads a Windows .exe).
+  4. ui_v3/app.js - Quick Drop: show the dropped file immediately ("Analyzing...") and
+                    ignore extra drops while an audit is already running.
+  5. gui_v3.py    - macOS frozen app: warm up the engine in the background shortly after
+                    the window opens, so the first Quick Drop is not a cold start.
   3. motor_flac.py + library_db.py
                   - ignore macOS AppleDouble stubs ("._Track.flac") that Finder
                     leaves on FAT/exFAT/SMB drives; they are not audio and would
@@ -142,6 +146,62 @@ def patch_library_db():
     return "library_db.py: patched"
 
 
+def patch_ui_quickdrop():
+    t = read("ui_v3/app.js")
+    if MARK in t:
+        return "ui_v3/app.js: already patched"
+    # (a) ignore drops while an audit is running
+    old = "async function launchQuickDrop(targetPath) {\n  if (!api()) return;\n"
+    new = (old +
+           "  if (state.dropRunning) {  // macOS port: avoid piling up duplicate drops\n"
+           "    showToast(\"Already auditing a file - wait for it to finish, or press Cancel\");\n"
+           "    return;\n"
+           "  }\n")
+    t = replace_once(t, old, new, "app.js launchQuickDrop guard")
+    # (b) instant placeholder row while nothing has been reported yet
+    old = "      ${state.dropResults.map((t, idx) => `"
+    new = (
+        "      ${state.dropRunning && !hasResults ? `\n"
+        "        <div class=\"recent-row\" style=\"cursor:default\"><!-- macOS port: instant feedback -->\n"
+        "          <span style=\"flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500\">"
+        "${esc(state.dropTarget ? state.dropTarget.split(/[\\\\/]/).pop() : \"\")}</span>\n"
+        "          <span class=\"finding-tag\">Analyzing…</span>\n"
+        "        </div>` : \"\"}\n"
+        + old)
+    t = replace_once(t, old, new, "app.js placeholder row")
+    write("ui_v3/app.js", t)
+    return "ui_v3/app.js: patched"
+
+
+def patch_engine_warmup():
+    t = read("gui_v3.py")
+    if "flac-engine-warmup" in t:
+        return "gui_v3.py (warm-up): already patched"
+    old = ("        _bind_native_dnd(window, api)\n"
+           "        if not settings.get(\"offline_mode\", False):\n")
+    new = (
+        "        _bind_native_dnd(window, api)\n"
+        "        if sys.platform == \"darwin\" and getattr(sys, \"frozen\", False):\n"
+        "            # macOS port: run the engine once on a non-existent path (it imports everything and\n"
+        "            # exits at once) so the OS caches it and the first Quick Drop starts fast.\n"
+        "            def _warm_engine() -> None:\n"
+        "                try:\n"
+        "                    time.sleep(2.5)\n"
+        "                    subprocess.run(\n"
+        "                        [sys.executable, \"--motor-cli\", \"--path\",\n"
+        "                         os.path.join(tempfile.gettempdir(), \"flac_verifier_warmup_nonexistent\")],\n"
+        "                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,\n"
+        "                        stderr=subprocess.DEVNULL, timeout=180,\n"
+        "                    )\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "            threading.Thread(target=_warm_engine, name=\"flac-engine-warmup\", daemon=True).start()\n"
+        "        if not settings.get(\"offline_mode\", False):\n")
+    write("gui_v3.py", replace_once(t, old, new, "gui_v3 warm-up"))
+    return "gui_v3.py (warm-up): patched"
+
+
 if __name__ == "__main__":
-    for step in (patch_main, patch_gui_v3, patch_motor_flac, patch_library_db):
+    for step in (patch_main, patch_gui_v3, patch_motor_flac, patch_library_db,
+                 patch_ui_quickdrop, patch_engine_warmup):
         print(step())
